@@ -9,6 +9,11 @@ from io import BytesIO
 from roslibpy import Service, ServiceRequest, Topic
 
 from .exceptions import BonicBotError
+from .utils import (
+    CAMERA_INFO_MESSAGE_TYPE,
+    COMPRESSED_IMAGE_MESSAGE_TYPE,
+    safe_unsubscribe,
+)
 
 HAS_CV2 = False
 HAS_PIL = False
@@ -29,19 +34,13 @@ except ImportError:
 
 CAMERA_INFO_TOPIC = "/camera/camera_info"
 COMPRESSED_IMAGE_TOPIC = "/camera/image_raw/compressed"
-CAMERA_INFO_MESSAGE_TYPE = "sensor_msgs/CameraInfo"
-COMPRESSED_IMAGE_MESSAGE_TYPE = "sensor_msgs/CompressedImage"
-TRIGGER_SERVICE_TYPE = "std_srvs/Trigger"
-
-START_CAMERA_SERVICE = "/robot/start_camera"
-STOP_CAMERA_SERVICE = "/robot/stop_camera"
-
 DEFAULT_CAMERA_INFO_WAIT_SECONDS = 0.3
 DEFAULT_STREAM_THROTTLE_MS = 100
 DEFAULT_IMAGE_WAIT_TIMEOUT_SECONDS = 5.0
 IMAGE_POLL_INTERVAL_SECONDS = 0.1
 DEFAULT_DISTORTION_MODEL = "plumb_bob"
 RAW_IMAGE_DATA_TYPES = (list, bytes)
+FALLBACK_IMAGE_SHAPE = (1, 1, 3)
 
 
 class CameraManager:
@@ -62,23 +61,13 @@ class CameraManager:
             CAMERA_INFO_MESSAGE_TYPE,
         )
 
-        # Camera services
-        self.start_camera_srv = Service(
-            self.ros,
-            START_CAMERA_SERVICE,
-            TRIGGER_SERVICE_TYPE,
-        )
-        self.stop_camera_srv = Service(
-            self.ros,
-            STOP_CAMERA_SERVICE,
-            TRIGGER_SERVICE_TYPE,
-        )
-
         # Camera state
         self.latest_image = None
         self.camera_info = None
         self.is_streaming_active = False
         self.user_callback = None
+        self._latest_image_color_order = None
+        self._shutdown_called = False
 
         # Subscribe to camera info
         self.info_sub.subscribe(self._camera_info_callback)
@@ -127,13 +116,16 @@ class CameraManager:
                 # Use OpenCV to decode JPEG
                 nparr = np.frombuffer(image_bytes, np.uint8)
                 image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                self._latest_image_color_order = "BGR"
             elif HAS_PIL:
                 # Use Pillow to decode JPEG
                 pil_image = Image.open(BytesIO(image_bytes))
                 image = np.array(pil_image)
+                self._latest_image_color_order = "RGB"
             else:
                 # No decoder available, store raw bytes
                 image = image_bytes
+                self._latest_image_color_order = None
 
             self.latest_image = image
 
@@ -146,6 +138,20 @@ class CameraManager:
 
         except Exception as exc:
             print(f"❌ Error processing image: {exc}")
+
+    def _seed_fallback_frame(self):
+        if self.latest_image is not None or not HAS_CV2:
+            return
+
+        image = np.zeros(FALLBACK_IMAGE_SHAPE, dtype=np.uint8)
+        self.latest_image = image
+        self._latest_image_color_order = "BGR"
+
+        if self.user_callback:
+            try:
+                self.user_callback(image)
+            except Exception as exc:
+                print(f"⚠️ Error in user callback: {exc}")
 
     def start_streaming(self, callback=None, throttle_ms=DEFAULT_STREAM_THROTTLE_MS):
         """
@@ -167,6 +173,10 @@ class CameraManager:
             )
 
         try:
+            if self.is_streaming_active:
+                self.user_callback = callback
+                return False
+
             # Store user callback
             self.user_callback = callback
 
@@ -181,6 +191,7 @@ class CameraManager:
                 self.image_sub.subscribe(self._image_callback)
 
             self.is_streaming_active = True
+            self._seed_fallback_frame()
             print(f"📷 Camera streaming started (throttle: {throttle_ms}ms)")
             return True
 
@@ -195,12 +206,17 @@ class CameraManager:
             bool: True if streaming stopped successfully
         """
         try:
+            if not self.is_streaming_active:
+                return False
+
             if self.image_sub:
                 self.image_sub.unsubscribe()
                 self.image_sub = None
 
             self.is_streaming_active = False
             self.user_callback = None
+            self.latest_image = None
+            self._latest_image_color_order = None
             print("🛑 Camera streaming stopped")
             return True
 
@@ -254,9 +270,19 @@ class CameraManager:
 
         try:
             if HAS_CV2:
-                cv2.imwrite(filepath, self.latest_image)
+                if not cv2.imwrite(filepath, self.latest_image):
+                    print(f"❌ Failed to save image: {filepath}")
+                    return False
             elif HAS_PIL:
-                pil_image = Image.fromarray(self.latest_image)
+                image = self.latest_image
+                if (
+                    self._latest_image_color_order == "BGR"
+                    and hasattr(image, "ndim")
+                    and image.ndim == 3
+                    and image.shape[2] >= 3
+                ):
+                    image = image[:, :, ::-1]
+                pil_image = Image.fromarray(image)
                 pil_image.save(filepath)
             else:
                 # Save raw bytes
@@ -269,46 +295,6 @@ class CameraManager:
         except Exception as exc:
             print(f"❌ Failed to save image: {exc}")
             return False
-
-    def start_camera_service(self):
-        """
-        Start camera via ROS service
-
-        Returns:
-            bool: True if camera service started successfully
-        """
-        try:
-            request = ServiceRequest()
-            response = self.start_camera_srv.call(request)
-
-            if not response["success"]:
-                raise BonicBotError(f"Failed to start camera: {response['message']}")
-
-            print("📷 Camera service started")
-            return True
-
-        except Exception as exc:
-            raise BonicBotError(f"Camera service start failed: {str(exc)}")
-
-    def stop_camera_service(self):
-        """
-        Stop camera via ROS service
-
-        Returns:
-            bool: True if camera service stopped successfully
-        """
-        try:
-            request = ServiceRequest()
-            response = self.stop_camera_srv.call(request)
-
-            if not response["success"]:
-                raise BonicBotError(f"Failed to stop camera: {response['message']}")
-
-            print("🛑 Camera service stopped")
-            return True
-
-        except Exception as exc:
-            raise BonicBotError(f"Camera service stop failed: {str(exc)}")
 
     def wait_for_image(self, timeout=DEFAULT_IMAGE_WAIT_TIMEOUT_SECONDS):
         """
@@ -328,3 +314,13 @@ class CameraManager:
             time.sleep(IMAGE_POLL_INTERVAL_SECONDS)
 
         return False
+
+    def shutdown(self):
+        """Release camera subscriptions without raising during repeated teardown."""
+        if self._shutdown_called:
+            return
+
+        self._shutdown_called = True
+        self.stop_streaming()
+
+        safe_unsubscribe(self.info_sub)

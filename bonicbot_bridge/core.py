@@ -46,7 +46,7 @@ class BonicBot:
         self.motion = None
         self.sensors = None
         self.system = None
-        self.camera = None
+        self._camera = None
         self.servo = None
 
         # Connect to robot
@@ -54,6 +54,12 @@ class BonicBot:
 
     def connect(self, timeout=DEFAULT_CONNECTION_TIMEOUT_SECONDS):
         """Establish connection to robot"""
+        if timeout <= 0:
+            raise ValueError("Connection timeout must be greater than 0")
+
+        if self.connected:
+            return True
+
         try:
             self.ros = Ros(host=self.host, port=self.port)
             self.ros.run()
@@ -70,11 +76,13 @@ class BonicBot:
             self.motion = MotionController(self.ros)
             self.sensors = SensorManager(self.ros)
             self.system = SystemController(self.ros)
-            self.camera = CameraManager(self.ros)
+            self.motion.system = self.system
+            self._camera = None
             self.servo = ServoController(self.ros)
 
             self.connected = True
             print(f"🤖 Connected to BonicBot at {self.host}:{self.port}")
+            return True
 
         except Exception as exc:
             raise ConnectionError(f"Connection failed: {str(exc)}")
@@ -82,10 +90,39 @@ class BonicBot:
     def disconnect(self):
         """Disconnect from robot"""
         if self.ros and self.ros.is_connected:
-            self.motion.stop()  # Safety stop
+            for controller in (
+                self.motion,
+                self.sensors,
+                self.system,
+                self._camera,
+                self.servo,
+            ):
+                if not controller:
+                    continue
+                try:
+                    if hasattr(controller, "shutdown"):
+                        controller.shutdown()
+                except Exception as exc:
+                    print(f"⚠️ Error during controller shutdown: {exc}")
+
+            try:
+                if self.motion:
+                    self.motion.stop()  # Safety stop
+            except Exception as exc:
+                print(f"⚠️ Error stopping motion during disconnect: {exc}")
+
             self.ros.terminate()
             self.connected = False
             print("🔌 Disconnected from BonicBot")
+
+    def _get_camera(self):
+        if self._camera is None:
+            self._camera = CameraManager(self.ros)
+        return self._camera
+
+    @property
+    def camera(self):
+        return self._get_camera()
 
     def __enter__(self):
         """Context manager entry"""
@@ -122,6 +159,8 @@ class BonicBot:
 
     def get_battery(self):
         """Get battery percentage"""
+        if not self.is_connected():
+            return None
         return self.sensors.get_battery()
 
     def get_position(self):
@@ -154,11 +193,13 @@ class BonicBot:
 
     def start_navigation(self):
         """Start navigation system"""
-        return self.motion.start_navigation()
+        return self.system.start_navigation()
 
     def stop_navigation(self):
         """Stop navigation system"""
-        return self.motion.stop_navigation()
+        if not self.system:
+            return False
+        return self.system.stop_navigation()
 
     def cancel_goal(self):
         """Cancel current navigation goal"""
@@ -205,43 +246,49 @@ class BonicBot:
         """
         Start camera streaming (client-side subscription)
 
-        Note: Call camera.start_camera_service() first to activate robot's camera hardware,
+        Note: Call bot.system.start_camera() first to activate robot's camera hardware,
         then call this to start receiving images in your script.
 
         Args:
             callback: Optional function(image) called for each frame
         """
-        return self.camera.start_streaming(callback=callback)
+        return self._get_camera().start_streaming(callback=callback)
 
     def stop_camera(self):
         """
         Stop camera streaming (client-side subscription)
         
-        Note: Call camera.stop_camera_service() after this to deactivate robot's camera
+        Note: Call bot.system.stop_camera() after this to deactivate robot's camera
         hardware for better performance.
         """
-        return self.camera.stop_streaming()
+        if not self._camera:
+            return False
+        return self._camera.stop_streaming()
 
     def get_image(self):
         """Get latest camera image"""
-        return self.camera.get_latest_image()
+        if not self._camera:
+            return None
+        return self._camera.get_latest_image()
 
     def save_image(self, filepath):
         """Save current camera image"""
-        return self.camera.save_image(filepath)
+        if not self._camera:
+            return False
+        return self._camera.save_image(filepath)
 
     # Servo shortcuts
     def set_servos(self, angles):
         """Set servo angles (dictionary of joint_name: angle_degrees)"""
         return self.servo.set_servo_angles(angles)
 
-    def move_left_arm(self, shoulder, elbow):
+    def move_left_arm(self, shoulder, elbow, wait=True):
         """Move left arm (shoulder, elbow angles in degrees)"""
-        return self.servo.move_left_arm(shoulder, elbow)
+        return self.servo.move_left_arm(shoulder, elbow, wait=wait)
 
-    def move_right_arm(self, shoulder, elbow):
+    def move_right_arm(self, shoulder, elbow, wait=True):
         """Move right arm (shoulder, elbow angles in degrees)"""
-        return self.servo.move_right_arm(shoulder, elbow)
+        return self.servo.move_right_arm(shoulder, elbow, wait=wait)
 
     def set_grippers(self, left, right):
         """Set gripper angles in degrees"""

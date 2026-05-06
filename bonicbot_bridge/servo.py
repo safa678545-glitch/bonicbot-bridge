@@ -4,14 +4,18 @@ Updated for separate controller groups
 """
 
 import math
+import threading
 import time
 
 from roslibpy import Topic
 
 from .exceptions import BonicBotError
-
-FLOAT64_MULTI_ARRAY_MESSAGE_TYPE = "std_msgs/Float64MultiArray"
-JOINT_STATE_MESSAGE_TYPE = "sensor_msgs/JointState"
+from .utils import (
+    FLOAT64_MULTI_ARRAY_MESSAGE_TYPE,
+    JOINT_STATE_MESSAGE_TYPE,
+    safe_unadvertise,
+    safe_unsubscribe,
+)
 
 LEFT_ARM_COMMAND_TOPIC = "/left_arm_controller/commands"
 RIGHT_ARM_COMMAND_TOPIC = "/right_arm_controller/commands"
@@ -59,6 +63,9 @@ DEFAULT_SERVO_ANGLES = {
     'neck_yaw': 0.0,
 }
 
+SIMPLIFIED_JOINT_NAMES = tuple(DEFAULT_SERVO_ANGLES.keys())
+VALID_SERVO_INPUT_NAMES = set(JOINT_NAME_MAP) | set(SIMPLIFIED_JOINT_NAMES)
+
 # Servo joint limits (min, max) in degrees
 # Note: User API uses degrees, but ROS topics use radians
 SERVO_LIMITS = {
@@ -84,6 +91,7 @@ class ServoController:
             ros_client: Connected roslibpy Ros instance
         """
         self.ros = ros_client
+        self._angles_lock = threading.Lock()
         
         # Create separate publishers for each controller group
         self.left_arm_pub = Topic(
@@ -153,7 +161,8 @@ class ServoController:
                     simplified_name = JOINT_NAME_MAP[name]
                     radians = positions[i]
                     degrees = math.degrees(radians)
-                    self.current_angles[simplified_name] = degrees
+                    with self._angles_lock:
+                        self.current_angles[simplified_name] = degrees
 
         except Exception as exc:
             print(f"⚠️ Error processing joint states: {exc}")
@@ -175,8 +184,8 @@ class ServoController:
         min_angle, max_angle = SERVO_LIMITS[joint_name]
         
         if angle < min_angle or angle > max_angle:
-            print(f"⚠️ Angle {angle}° for {joint_name} outside limits [{min_angle}°, {max_angle}°], clamping")
-            angle = max(min_angle, min(max_angle, angle))
+            print(f"⚠️ Angle {angle}° for {joint_name} outside limits [{min_angle}°, {max_angle}°], rejecting")
+            return None
 
         return angle
 
@@ -186,7 +195,15 @@ class ServoController:
 
         time.sleep(COMMAND_PUBLISH_DELAY_SECONDS)
 
-    def move_left_arm(self, shoulder, elbow):
+    def _get_current_angle(self, joint_name):
+        with self._angles_lock:
+            return self.current_angles[joint_name]
+
+    def _set_current_angles(self, **angles):
+        with self._angles_lock:
+            self.current_angles.update(angles)
+
+    def move_left_arm(self, shoulder, elbow, wait=True):
         """
         Move left arm (shoulder and elbow)
 
@@ -201,6 +218,8 @@ class ServoController:
             # Validate angles
             shoulder = self._validate_angle('left_shoulder', shoulder)
             elbow = self._validate_angle('left_elbow', elbow)
+            if shoulder is None or elbow is None:
+                return False
 
             # Convert to radians
             shoulder_rad = math.radians(shoulder)
@@ -211,15 +230,14 @@ class ServoController:
             self._publish_messages((self.left_arm_pub, msg))
 
             # Update internal state
-            self.current_angles['left_shoulder'] = shoulder
-            self.current_angles['left_elbow'] = elbow
+            self._set_current_angles(left_shoulder=shoulder, left_elbow=elbow)
 
             return True
 
         except Exception as exc:
             raise BonicBotError(f"Failed to move left arm: {str(exc)}")
 
-    def move_right_arm(self, shoulder, elbow):
+    def move_right_arm(self, shoulder, elbow, wait=True):
         """
         Move right arm (shoulder and elbow)
 
@@ -234,6 +252,8 @@ class ServoController:
             # Validate angles
             shoulder = self._validate_angle('right_shoulder', shoulder)
             elbow = self._validate_angle('right_elbow', elbow)
+            if shoulder is None or elbow is None:
+                return False
 
             # Convert to radians
             shoulder_rad = math.radians(shoulder)
@@ -244,8 +264,7 @@ class ServoController:
             self._publish_messages((self.right_arm_pub, msg))
 
             # Update internal state
-            self.current_angles['right_shoulder'] = shoulder
-            self.current_angles['right_elbow'] = elbow
+            self._set_current_angles(right_shoulder=shoulder, right_elbow=elbow)
 
             return True
 
@@ -267,6 +286,8 @@ class ServoController:
             # Validate angles
             left = self._validate_angle('left_gripper', left)
             right = self._validate_angle('right_gripper', right)
+            if left is None or right is None:
+                return False
 
             # Convert to radians
             left_rad = math.radians(left)
@@ -281,8 +302,7 @@ class ServoController:
             )
 
             # Update internal state
-            self.current_angles['left_gripper'] = left
-            self.current_angles['right_gripper'] = right
+            self._set_current_angles(left_gripper=left, right_gripper=right)
 
             return True
 
@@ -320,6 +340,8 @@ class ServoController:
         try:
             # Validate angle
             angle = self._validate_angle('left_gripper', angle)
+            if angle is None:
+                return False
 
             # Convert to radians
             angle_rad = math.radians(angle)
@@ -329,7 +351,7 @@ class ServoController:
             self._publish_messages((self.left_gripper_pub, msg))
 
             # Update internal state
-            self.current_angles['left_gripper'] = angle
+            self._set_current_angles(left_gripper=angle)
 
             return True
 
@@ -349,6 +371,8 @@ class ServoController:
         try:
             # Validate angle
             angle = self._validate_angle('right_gripper', angle)
+            if angle is None:
+                return False
 
             # Convert to radians
             angle_rad = math.radians(angle)
@@ -358,7 +382,7 @@ class ServoController:
             self._publish_messages((self.right_gripper_pub, msg))
 
             # Update internal state
-            self.current_angles['right_gripper'] = angle
+            self._set_current_angles(right_gripper=angle)
 
             return True
 
@@ -378,6 +402,8 @@ class ServoController:
         try:
             # Validate angle
             yaw = self._validate_angle('neck_yaw', yaw)
+            if yaw is None:
+                return False
 
             # Convert to radians
             yaw_rad = math.radians(yaw)
@@ -387,7 +413,7 @@ class ServoController:
             self._publish_messages((self.head_pub, msg))
 
             # Update internal state
-            self.current_angles['neck_yaw'] = yaw
+            self._set_current_angles(neck_yaw=yaw)
 
             return True
 
@@ -428,10 +454,15 @@ class ServoController:
         Returns:
             bool: True if command sent successfully
         """
-        self.move_left_arm(RESET_SERVO_ANGLE, RESET_SERVO_ANGLE)
-        self.move_right_arm(RESET_SERVO_ANGLE, RESET_SERVO_ANGLE)
-        self.set_grippers(RESET_SERVO_ANGLE, RESET_SERVO_ANGLE)
-        self.set_neck(RESET_SERVO_ANGLE)
+        reset_rad = math.radians(RESET_SERVO_ANGLE)
+        self._publish_messages(
+            (self.left_arm_pub, {'data': [reset_rad, reset_rad]}),
+            (self.right_arm_pub, {'data': [reset_rad, reset_rad]}),
+            (self.left_gripper_pub, {'data': [reset_rad]}),
+            (self.right_gripper_pub, {'data': [reset_rad]}),
+            (self.head_pub, {'data': [reset_rad]}),
+        )
+        self._set_current_angles(**DEFAULT_SERVO_ANGLES)
         return True
 
     def get_servo_angles(self):
@@ -447,10 +478,11 @@ class ServoController:
         time.sleep(JOINT_STATE_FEEDBACK_DELAY_SECONDS)
 
         # Round all values to 2 decimal places for cleaner output
-        return {
-            joint: round(angle, SERVO_ANGLE_ROUND_DIGITS)
-            for joint, angle in self.current_angles.items()
-        }
+        with self._angles_lock:
+            return {
+                joint: round(angle, SERVO_ANGLE_ROUND_DIGITS)
+                for joint, angle in self.current_angles.items()
+            }
 
     def get_servo_limits(self):
         """
@@ -469,25 +501,48 @@ class ServoController:
         Deprecated: Use move_left_arm(), move_right_arm(), set_grippers(), set_neck() instead
         """
         result = True
+        invalid_joints = set(angles) - VALID_SERVO_INPUT_NAMES
+        if invalid_joints:
+            return False
 
         # Map old joint names to new methods
-        if any(joint_name in angles for joint_name in LEFT_ARM_LEGACY_JOINTS):
-            shoulder = angles.get(LEFT_ARM_LEGACY_JOINTS[0], self.current_angles['left_shoulder'])
-            elbow = angles.get(LEFT_ARM_LEGACY_JOINTS[1], self.current_angles['left_elbow'])
+        if any(joint_name in angles for joint_name in LEFT_ARM_LEGACY_JOINTS + ('left_shoulder', 'left_elbow')):
+            shoulder = angles.get(
+                LEFT_ARM_LEGACY_JOINTS[0],
+                angles.get('left_shoulder', self._get_current_angle('left_shoulder')),
+            )
+            elbow = angles.get(
+                LEFT_ARM_LEGACY_JOINTS[1],
+                angles.get('left_elbow', self._get_current_angle('left_elbow')),
+            )
             result = result and self.move_left_arm(shoulder, elbow)
 
-        if any(joint_name in angles for joint_name in RIGHT_ARM_LEGACY_JOINTS):
-            shoulder = angles.get(RIGHT_ARM_LEGACY_JOINTS[0], self.current_angles['right_shoulder'])
-            elbow = angles.get(RIGHT_ARM_LEGACY_JOINTS[1], self.current_angles['right_elbow'])
+        if any(joint_name in angles for joint_name in RIGHT_ARM_LEGACY_JOINTS + ('right_shoulder', 'right_elbow')):
+            shoulder = angles.get(
+                RIGHT_ARM_LEGACY_JOINTS[0],
+                angles.get('right_shoulder', self._get_current_angle('right_shoulder')),
+            )
+            elbow = angles.get(
+                RIGHT_ARM_LEGACY_JOINTS[1],
+                angles.get('right_elbow', self._get_current_angle('right_elbow')),
+            )
             result = result and self.move_right_arm(shoulder, elbow)
 
-        if any(joint_name in angles for joint_name in GRIPPER_LEGACY_JOINTS):
-            left = angles.get(GRIPPER_LEGACY_JOINTS[0], self.current_angles['left_gripper'])
-            right = angles.get(GRIPPER_LEGACY_JOINTS[1], self.current_angles['right_gripper'])
+        if any(joint_name in angles for joint_name in GRIPPER_LEGACY_JOINTS + ('left_gripper', 'right_gripper')):
+            left = angles.get(
+                GRIPPER_LEGACY_JOINTS[0],
+                angles.get('left_gripper', self._get_current_angle('left_gripper')),
+            )
+            right = angles.get(
+                GRIPPER_LEGACY_JOINTS[1],
+                angles.get('right_gripper', self._get_current_angle('right_gripper')),
+            )
             result = result and self.set_grippers(left, right)
 
-        if NECK_LEGACY_JOINT in angles:
-            result = result and self.set_neck(angles[NECK_LEGACY_JOINT])
+        if NECK_LEGACY_JOINT in angles or 'neck_yaw' in angles:
+            result = result and self.set_neck(
+                angles.get(NECK_LEGACY_JOINT, angles.get('neck_yaw'))
+            )
 
         return result
 
@@ -512,4 +567,17 @@ class ServoController:
         if simplified_name not in self.current_angles:
             raise BonicBotError(f"Unknown servo joint: {joint_name}")
 
-        return self.current_angles[simplified_name]
+        return self._get_current_angle(simplified_name)
+
+    def shutdown(self):
+        """Release servo topics during teardown."""
+        safe_unsubscribe(self.joint_state_sub)
+
+        for publisher in (
+            self.left_arm_pub,
+            self.right_arm_pub,
+            self.head_pub,
+            self.left_gripper_pub,
+            self.right_gripper_pub,
+        ):
+            safe_unadvertise(publisher)

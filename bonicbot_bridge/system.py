@@ -2,18 +2,18 @@
 System controller for high-level robot operations
 """
 
+import time
+
 from roslibpy import Service, ServiceRequest, Topic
 
 from .exceptions import SystemError
-
-ROBOT_STATE_TOPIC = "/robot/state"
-MAPPING_STATUS_TOPIC = "/robot/mapping_active"
-NAVIGATION_STATUS_TOPIC = "/robot/navigation_active"
-CAMERA_STATUS_TOPIC = "/robot/camera_active"
-
-STRING_MESSAGE_TYPE = "std_msgs/String"
-BOOL_MESSAGE_TYPE = "std_msgs/Bool"
-TRIGGER_SERVICE_TYPE = "std_srvs/Trigger"
+from .utils import (
+    BOOL_MESSAGE_TYPE,
+    STRING_MESSAGE_TYPE,
+    TRIGGER_SERVICE_TYPE,
+    call_trigger_service,
+    safe_unsubscribe,
+)
 
 START_MAPPING_SERVICE = "/robot/start_mapping"
 STOP_MAPPING_SERVICE = "/robot/stop_mapping"
@@ -25,6 +25,10 @@ STOP_CAMERA_SERVICE = "/robot/stop_camera"
 
 DEFAULT_ROBOT_STATE = "idle"
 DEFAULT_MAP_NAME = "my_map"
+NAVIGATION_READY_TIMEOUT_SECONDS = 5.0
+NAVIGATION_READY_POLL_INTERVAL_SECONDS = 0.1
+INACTIVE_RESPONSE_TEXT = "not active"
+SERVICE_CALL_TIMEOUT_SECONDS = 2.0
 
 
 class SystemController:
@@ -110,6 +114,18 @@ class SystemController:
         """Update camera status"""
         self.camera_active = msg["data"]
 
+    def _is_inactive_response(self, response):
+        message = str(response.get("message", "")).lower()
+        return INACTIVE_RESPONSE_TEXT in message
+
+    def _wait_for_navigation_ready(self):
+        start_time = time.time()
+        while (time.time() - start_time) < NAVIGATION_READY_TIMEOUT_SECONDS:
+            if self.is_navigating():
+                return True
+            time.sleep(NAVIGATION_READY_POLL_INTERVAL_SECONDS)
+        return self.is_navigating()
+
     def start_mapping(self):
         """
         Start SLAM mapping mode
@@ -118,16 +134,16 @@ class SystemController:
             bool: True if mapping started successfully
         """
         try:
-            request = ServiceRequest()
-            response = self.start_mapping_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to start mapping: {response['message']}")
-
+            call_trigger_service(
+                self.start_mapping_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to start mapping",
+            )
+            self.mapping_active = True
             print("🗺️ Mapping started - robot will create a map as it moves")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
             raise SystemError(f"Mapping start failed: {str(exc)}")
 
     def stop_mapping(self):
@@ -137,17 +153,22 @@ class SystemController:
         Returns:
             bool: True if mapping stopped successfully
         """
+        if not self.mapping_active:
+            return False
+
         try:
-            request = ServiceRequest()
-            response = self.stop_mapping_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to stop mapping: {response['message']}")
-
+            call_trigger_service(
+                self.stop_mapping_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to stop mapping",
+            )
+            self.mapping_active = False
             print("🛑 Mapping stopped")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
+            if INACTIVE_RESPONSE_TEXT in str(exc).lower():
+                return False
             raise SystemError(f"Mapping stop failed: {str(exc)}")
 
     def save_map(self, name=DEFAULT_MAP_NAME):
@@ -160,17 +181,21 @@ class SystemController:
         Returns:
             bool: True if map saved successfully
         """
+        if not self.mapping_active:
+            return False
+
         try:
-            request = ServiceRequest()
-            response = self.save_map_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to save map: {response['message']}")
-
-            print(f"💾 Map saved successfully: {response['message']}")
+            call_trigger_service(
+                self.save_map_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to save map",
+            )
+            print("💾 Map saved successfully")
             return True
-            
-        except Exception as exc:
+        except SystemError as exc:
+            if INACTIVE_RESPONSE_TEXT in str(exc).lower():
+                return False
             raise SystemError(f"Map save failed: {str(exc)}")
 
     def start_navigation(self):
@@ -180,17 +205,23 @@ class SystemController:
         Returns:
             bool: True if navigation started successfully
         """
+        if self.is_mapping():
+            return False
+
         try:
-            request = ServiceRequest()
-            response = self.start_nav_srv.call(request)
+            call_trigger_service(
+                self.start_nav_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to start navigation",
+            )
+            if not self._wait_for_navigation_ready():
+                return False
 
-            if not response['success']:
-                raise SystemError(f"Failed to start navigation: {response['message']}")
-
+            self.navigation_active = True
             print("🧭 Navigation started - robot can now navigate to goals")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
             raise SystemError(f"Navigation start failed: {str(exc)}")
 
     def stop_navigation(self):
@@ -201,16 +232,16 @@ class SystemController:
             bool: True if navigation stopped successfully
         """
         try:
-            request = ServiceRequest()
-            response = self.stop_nav_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to stop navigation: {response['message']}")
-
+            call_trigger_service(
+                self.stop_nav_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to stop navigation",
+            )
+            self.navigation_active = False
             print("🛑 Navigation stopped")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
             raise SystemError(f"Navigation stop failed: {str(exc)}")
 
     def get_system_status(self):
@@ -248,16 +279,15 @@ class SystemController:
             bool: True if camera started successfully
         """
         try:
-            request = ServiceRequest()
-            response = self.start_camera_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to start camera: {response['message']}")
-
+            call_trigger_service(
+                self.start_camera_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to start camera",
+            )
             print("📷 Camera started")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
             raise SystemError(f"Camera start failed: {str(exc)}")
 
     def stop_camera(self):
@@ -268,16 +298,15 @@ class SystemController:
             bool: True if camera stopped successfully
         """
         try:
-            request = ServiceRequest()
-            response = self.stop_camera_srv.call(request)
-
-            if not response['success']:
-                raise SystemError(f"Failed to stop camera: {response['message']}")
-
+            call_trigger_service(
+                self.stop_camera_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                SystemError,
+                "Failed to stop camera",
+            )
             print("🛑 Camera stopped")
             return True
-
-        except Exception as exc:
+        except SystemError as exc:
             raise SystemError(f"Camera stop failed: {str(exc)}")
 
     def is_camera_active(self):
@@ -322,19 +351,21 @@ class SystemController:
         """
         print("🔧 Starting mapping and navigation together...")
 
-        success = True
-
-        # Start mapping first
-        if not self.start_mapping():
-            success = False
-
-        # Then start navigation (will work with online SLAM)
-        if success and not self.start_navigation():
-            success = False
+        success = self.start_mapping()
 
         if success:
-            print("✅ Robot ready for exploration (mapping + navigation)")
+            print("✅ Robot ready for exploration (mapping)")
         else:
-            print("❌ Failed to start mapping and navigation")
+            print("❌ Failed to start mapping")
 
         return success
+
+    def shutdown(self):
+        """Release system subscriptions during teardown."""
+        for topic in (
+            self.state_sub,
+            self.mapping_status_sub,
+            self.nav_status_sub,
+            self.camera_status_sub,
+        ):
+            safe_unsubscribe(topic)

@@ -7,8 +7,9 @@ import time
 
 from roslibpy import Topic
 
+from .utils import ODOMETRY_MESSAGE_TYPE, safe_unsubscribe
+
 ODOMETRY_TOPIC = "/diff_cont/odom"
-ODOMETRY_MESSAGE_TYPE = "nav_msgs/Odometry"
 
 INITIAL_DATA_WAIT_SECONDS = 0.5
 DEFAULT_BATTERY_PERCENT = 85.0
@@ -25,6 +26,7 @@ class SensorManager:
         self.current_pose = None
         self.battery_level = 0.0
         self.lidar_data = None
+        self._position_sub = None
 
         # Subscribers
         self.odom_sub = Topic(self.ros, ODOMETRY_TOPIC, ODOMETRY_MESSAGE_TYPE)
@@ -77,7 +79,7 @@ class SensorManager:
     def get_heading(self):
         """Get current robot heading in degrees"""
         position = self.get_position()
-        return position["theta"] if position else DEFAULT_POSITION_VALUE
+        return position["theta"] % 360 if position else DEFAULT_POSITION_VALUE
 
     def get_battery(self):
         """
@@ -142,7 +144,11 @@ class SensorManager:
             if position:
                 callback(position["x"], position["y"], position["theta"])
 
-        self.odom_sub.subscribe(handle_position_update)
+        if self._position_sub:
+            self._position_sub.unsubscribe()
+
+        self._position_sub = Topic(self.ros, ODOMETRY_TOPIC, ODOMETRY_MESSAGE_TYPE)
+        self._position_sub.subscribe(handle_position_update)
 
     def get_sensor_info(self):
         """
@@ -159,3 +165,9 @@ class SensorManager:
             "sensors_active": position is not None,
             "timestamp": time.time(),
         }
+
+    def shutdown(self):
+        """Release sensor subscriptions during teardown."""
+        for topic in (self._position_sub, self.odom_sub):
+            safe_unsubscribe(topic)
+        self._position_sub = None

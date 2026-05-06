@@ -3,18 +3,22 @@ Motion controller for robot movement and navigation
 """
 
 import math
+import threading
 import time
 
 from roslibpy import Service, ServiceRequest, Topic
 
 from .exceptions import NavigationError
-
-TWIST_MESSAGE_TYPE = "geometry_msgs/Twist"
-POSE_STAMPED_MESSAGE_TYPE = "geometry_msgs/PoseStamped"
-POSE_WITH_COVARIANCE_MESSAGE_TYPE = "geometry_msgs/PoseWithCovarianceStamped"
-STRING_MESSAGE_TYPE = "std_msgs/String"
-FLOAT32_MESSAGE_TYPE = "std_msgs/Float32"
-TRIGGER_SERVICE_TYPE = "std_srvs/Trigger"
+from .utils import (
+    FLOAT32_MESSAGE_TYPE,
+    POSE_STAMPED_MESSAGE_TYPE,
+    POSE_WITH_COVARIANCE_MESSAGE_TYPE,
+    STRING_MESSAGE_TYPE,
+    TRIGGER_SERVICE_TYPE,
+    TWIST_MESSAGE_TYPE,
+    call_trigger_service,
+    safe_unsubscribe,
+)
 
 CMD_VEL_TOPIC = "/cmd_vel"
 GOAL_POSE_TOPIC = "/goal_pose"
@@ -33,9 +37,10 @@ CMD_VEL_PUBLISH_RATE_HZ = 10
 STATUS_POLL_INTERVAL_SECONDS = 0.1
 INITIAL_POSE_TOPIC_READY_DELAY_SECONDS = 0.15
 INITIAL_POSE_PUBLISH_SETTLE_DELAY_SECONDS = 0.2
+SERVICE_CALL_TIMEOUT_SECONDS = 65.0
 
 MAP_FRAME_ID = "map"
-NAV_STATUS_IDLE = "idle"
+NAV_STATUS_IDLE = "inactive"
 NAV_STATUS_NAVIGATING = "navigating"
 NAV_STATUS_GOAL_REACHED = "goal_reached"
 NAV_STATUS_GOAL_FAILED = "goal_failed"
@@ -66,16 +71,6 @@ class MotionController:
         self.distance_sub = Topic(self.ros, DISTANCE_TO_GOAL_TOPIC, FLOAT32_MESSAGE_TYPE)
 
         # Navigation services
-        self.start_nav_srv = Service(
-            self.ros,
-            START_NAVIGATION_SERVICE,
-            TRIGGER_SERVICE_TYPE,
-        )
-        self.stop_nav_srv = Service(
-            self.ros,
-            STOP_NAVIGATION_SERVICE,
-            TRIGGER_SERVICE_TYPE,
-        )
         self.cancel_nav_srv = Service(
             self.ros,
             CANCEL_NAVIGATION_SERVICE,
@@ -84,7 +79,10 @@ class MotionController:
 
         # State tracking
         self.nav_status = NAV_STATUS_IDLE
-        self.distance_to_goal = 0.0
+        self.distance_to_goal = None
+        self._goal_active = False
+        self._move_cancel = threading.Event()
+        self.system = None
 
         # Subscribe to status updates
         self.nav_status_sub.subscribe(self._nav_status_callback)
@@ -101,8 +99,9 @@ class MotionController:
     def _move_for_duration(self, duration, linear_x=0, linear_y=0, angular_z=0):
         interval = 1.0 / CMD_VEL_PUBLISH_RATE_HZ
         start_time = time.time()
+        self._move_cancel.clear()
 
-        while (time.time() - start_time) < duration:
+        while (time.time() - start_time) < duration and not self._move_cancel.is_set():
             self.move(linear_x=linear_x, linear_y=linear_y, angular_z=angular_z)
             time.sleep(interval)
 
@@ -170,6 +169,7 @@ class MotionController:
 
     def stop(self):
         """Stop all robot movement"""
+        self._move_cancel.set()
         self.move(0, 0, 0)
 
     def go_to(self, x, y, theta=0):
@@ -184,6 +184,10 @@ class MotionController:
         Returns:
             bool: True if goal was sent successfully
         """
+        if self.system is not None:
+            if not self.system.is_navigating():
+                return False
+
         try:
             # Convert degrees to radians for ROS message
             theta_rad = math.radians(theta)
@@ -206,42 +210,32 @@ class MotionController:
 
             # Publish goal
             self.goal_pub.publish(goal_msg)
+            self.nav_status = NAV_STATUS_NAVIGATING
+            self._goal_active = True
             print(f"🎯 Navigation goal set: ({x:.2f}, {y:.2f}, θ={theta:.1f}°)")
             return True
 
         except Exception as exc:
             raise NavigationError(f"Failed to set navigation goal: {str(exc)}")
 
-    def start_navigation(self):
-        """Start navigation system"""
-        request = ServiceRequest()
-        response = self.start_nav_srv.call(request)
-
-        if not response['success']:
-            raise NavigationError(f"Failed to start navigation: {response['message']}")
-
-        print("🧭 Navigation system started")
-        return True
-
-    def stop_navigation(self):
-        """Stop navigation system"""
-        request = ServiceRequest()
-        response = self.stop_nav_srv.call(request)
-
-        if not response['success']:
-            raise NavigationError(f"Failed to stop navigation: {response['message']}")
-
-        print("🛑 Navigation system stopped")
-        return True
-
     def cancel_goal(self):
         """Cancel current navigation goal"""
-        request = ServiceRequest()
-        response = self.cancel_nav_srv.call(request)
+        if not self._goal_active:
+            return False
 
-        if not response['success']:
-            raise NavigationError(f"Failed to cancel goal: {response['message']}")
+        try:
+            call_trigger_service(
+                self.cancel_nav_srv,
+                SERVICE_CALL_TIMEOUT_SECONDS,
+                NavigationError,
+                "Failed to cancel goal",
+            )
+        except NavigationError as exc:
+            raise NavigationError(str(exc))
 
+        self._goal_active = False
+        self.nav_status = NAV_STATUS_CANCELLED
+        self.distance_to_goal = None
         print("❌ Navigation goal cancelled")
         return True
 
@@ -257,9 +251,18 @@ class MotionController:
         Returns:
             bool: True if pose was set successfully
         """
+        if self.nav_status == NAV_STATUS_NAVIGATING:
+            return False
+
         try:
             # Convert degrees to radians for ROS message
             theta_rad = math.radians(theta)
+            
+            # Create valid covariance array
+            cov = [0.0] * POSE_COVARIANCE_LENGTH
+            cov[0] = 0.25   # X variance
+            cov[7] = 0.25   # Y variance
+            cov[35] = 0.068 # Yaw variance
             
             # Create initial pose topic
             initial_pose_pub = Topic(
@@ -275,8 +278,8 @@ class MotionController:
             pose_msg = {
                 'header': {
                     'stamp': {
-                        'sec': int(time.time()),
-                        'nanosec': int((time.time() % 1) * NANOSECONDS_PER_SECOND)
+                        'sec': 0,
+                        'nanosec': 0
                     },
                     'frame_id': MAP_FRAME_ID
                 },
@@ -290,7 +293,7 @@ class MotionController:
                             'w': math.cos(theta_rad / 2)
                         }
                     },
-                    'covariance': [0.0] * POSE_COVARIANCE_LENGTH
+                    'covariance': cov
                 }
             }
 
@@ -326,6 +329,8 @@ class MotionController:
                     print("❌ Goal failed!")
                 else:
                     print("🚫 Goal cancelled!")
+                self._goal_active = False
+                self.distance_to_goal = None
                 return self.nav_status
 
             time.sleep(STATUS_POLL_INTERVAL_SECONDS)
@@ -344,3 +349,13 @@ class MotionController:
     def is_moving(self):
         """Check if robot is currently moving"""
         return self.nav_status == NAV_STATUS_NAVIGATING
+
+    def shutdown(self):
+        """Release motion subscriptions during teardown."""
+        try:
+            self.stop()
+        except Exception as exc:
+            print(f"⚠️ Error stopping motion during shutdown: {exc}")
+
+        for topic in (self.nav_status_sub, self.distance_sub):
+            safe_unsubscribe(topic)
